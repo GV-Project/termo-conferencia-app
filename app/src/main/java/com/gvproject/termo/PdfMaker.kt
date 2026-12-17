@@ -96,7 +96,7 @@ class PdfMaker(private val cfg: Cfg, private val dataConf: String, private val r
 
         fun nova(titulo: String, sub: String) {
             start()
-            rect(0f, HT - 76, W, 76, NAVY); rect(0f, HT - 79, W, 3f, GOLD)
+            rect(0f, HT - 76, W, 76f, NAVY); rect(0f, HT - 79, W, 3f, GOLD)
             t(M, HT - 27, "${cfg.sigla}  ·  ${cfg.setor.uppercase()}", 9f, true, GOLD)
             t(M, HT - 49, titulo, 19f, true, Color.WHITE)
             t(M, HT - 65, sub, 10f, false, SOFT)
