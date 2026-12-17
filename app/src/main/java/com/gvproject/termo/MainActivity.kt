@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -13,7 +14,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -57,6 +65,8 @@ class VM(app: Application) : AndroidViewModel(app) {
     var dataConf by mutableStateOf(SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date()))
     var arquivo by mutableStateOf("")
     val reqs = mutableStateListOf<ReqState>()
+    val semItem = mutableStateListOf<String>()
+    var aviso by mutableStateOf("")
     var saidaUri: Uri? = null
     var saidaNome by mutableStateOf("")
 
@@ -74,23 +84,56 @@ class VM(app: Application) : AndroidViewModel(app) {
             .putString("responsavel", c.responsavel).putString("cargo", c.cargo).apply()
     }
 
-    fun ler(uris: List<Uri>) {
-        busy = true; msg = "Lendo comprovantes…"
+    private fun reduzir(b: Bitmap, max: Int): Bitmap {
+        val k = minOf(1f, max.toFloat() / maxOf(b.width, b.height))
+        return if (k >= 1f) b else Bitmap.createScaledBitmap(b, (b.width * k).toInt(), (b.height * k).toInt(), true)
+    }
+
+    /** Recebe todas as imagens de uma vez: separa comprovantes e fotos e liga cada foto ao seu item. */
+    fun processar(uris: List<Uri>) {
+        busy = true; msg = "Lendo imagens…"
         viewModelScope.launch {
             try {
-                reqs.clear()
-                for (u in uris) {
-                    val scanBmp = withContext(Dispatchers.Default) { Scan.prep(Scan.load(ctx, u, 2000)) }
-                    val f = File(ctx.cacheDir, "scan_${System.nanoTime()}.png")
-                    withContext(Dispatchers.IO) { f.outputStream().use { scanBmp.compress(Bitmap.CompressFormat.PNG, 100, it) } }
-                    val o = Ocr.interpretar(Ocr.linhas(scanBmp))
-                    val soma = o.itens.sumOf { it.pedido * it.preco }
-                    val confere = o.totalOcr?.let { Math.abs(soma - it) < 0.01 }
-                    val r = ReqState(f.path, o.totalOcr, confere, o.num, o.data, o.unidade)
-                    o.itens.forEach { r.itens.add(ItemState(it.nome, fmtN(it.pedido), String.format(Locale("pt", "BR"), "%.2f", it.preco))) }
-                    if (o.itens.isEmpty()) r.itens.add(ItemState())
-                    reqs.add(r)
+                reqs.clear(); semItem.clear()
+                val fotos = ArrayList<Pair<String, String>>()
+                var nComp = 0
+                for ((n, u) in uris.withIndex()) {
+                    msg = "Lendo imagem ${n + 1} de ${uris.size}…"
+                    val bmp = withContext(Dispatchers.Default) { Scan.load(ctx, u, 1800) }
+                    val det = Ocr.detectar(bmp)
+                    if (det.comprovante) {
+                        for (parte in Ocr.dividir(det.linhas, det.bmp.width, det.bmp.height)) {
+                            val a = parte.area
+                            if (a.width() < 100 || a.height() < 100) continue
+                            val crop = Bitmap.createBitmap(det.bmp, a.left, a.top, a.width(), a.height())
+                            val sc = withContext(Dispatchers.Default) { Scan.prep(crop) }
+                            val f = File(ctx.cacheDir, "scan_${System.nanoTime()}.png")
+                            withContext(Dispatchers.IO) { f.outputStream().use { sc.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+                            val o1 = Ocr.interpretar(Ocr.linhas(sc))
+                            val o2 = Ocr.interpretar(Ocr.agrupar(parte.linhas))
+                            val o = if (o2.itens.size > o1.itens.size) o2 else o1
+                            val soma = o.itens.sumOf { it.pedido * it.preco }
+                            val confere = o.totalOcr?.let { Math.abs(soma - it) < 0.01 }
+                            val r = ReqState(f.path, o.totalOcr, confere, o.num, o.data, o.unidade)
+                            o.itens.forEach { r.itens.add(ItemState(it.nome, fmtN(it.pedido), String.format(Locale("pt", "BR"), "%.2f", it.preco))) }
+                            if (o.itens.isEmpty()) r.itens.add(ItemState())
+                            reqs.add(r); nComp++
+                        }
+                    } else {
+                        val f = File(ctx.cacheDir, "foto_${System.nanoTime()}.jpg")
+                        withContext(Dispatchers.IO) { f.outputStream().use { reduzir(bmp, 1000).compress(Bitmap.CompressFormat.JPEG, 85, it) } }
+                        fotos.add(f.path to det.texto)
+                    }
                 }
+                if (nComp == 0) { msg = "Não encontrei nenhum comprovante nas imagens."; return@launch }
+                val itens = reqs.flatMap { it.itens }
+                var ligadas = 0
+                for ((path, texto) in fotos) {
+                    val item = Casar.escolher(texto, itens)
+                    if (item != null) { item.fotos.add(path); ligadas++ } else semItem.add(path)
+                }
+                aviso = "$nComp comprovante(s) e ${fotos.size} foto(s) lidos. $ligadas foto(s) ligadas aos itens" +
+                    if (semItem.isNotEmpty()) "; ${semItem.size} sem item: escolha abaixo." else "."
                 arquivo = nomeArquivo()
                 tela = 1; msg = ""
             } catch (e: Exception) {
@@ -153,7 +196,7 @@ class VM(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun nova() { reqs.clear(); tela = 0; msg = "" }
+    fun nova() { reqs.clear(); semItem.clear(); tela = 0; msg = ""; aviso = "" }
 }
 
 class MainActivity : ComponentActivity() {
@@ -196,12 +239,13 @@ fun App(vm: VM = viewModel()) {
 
 @Composable
 fun Home(vm: VM) {
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { if (it.isNotEmpty()) vm.ler(it) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { if (it.isNotEmpty()) vm.processar(it) }
     var c by remember { mutableStateOf(vm.cfg) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Topo("Termo de Conferência de Materiais")
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("1. Anexe o comprovante de cada requisição", fontWeight = FontWeight.Bold)
+            Text("1. Anexe todas as imagens de uma vez: comprovantes e fotos dos itens", fontWeight = FontWeight.Bold)
+            Text("O app separa os comprovantes das fotos e liga cada foto ao item certo.", color = Color(0xFF5B6573))
             Campo(vm.dataConf, { vm.dataConf = it }, "Data da conferência")
             Text("Responsável", fontWeight = FontWeight.Bold)
             Campo(c.instituicao, { c = c.copy(instituicao = it) }, "Instituição")
@@ -210,8 +254,18 @@ fun Home(vm: VM) {
             Campo(c.responsavel, { c = c.copy(responsavel = it) }, "Nome do responsável")
             Campo(c.cargo, { c = c.copy(cargo = it) }, "Cargo")
             if (vm.msg.isNotBlank()) Text(vm.msg, color = Color(0xFFB3261E))
-            Button({ vm.salvarCfg(c); pick.launch("image/*") }, Modifier.fillMaxWidth().height(54.dp)) { Text("Anexar comprovantes", fontSize = 16.sp) }
+            Button({ vm.salvarCfg(c); pick.launch("image/*") }, Modifier.fillMaxWidth().height(54.dp)) { Text("Anexar imagens", fontSize = 16.sp) }
         }
+    }
+}
+
+@Composable
+fun Mini(path: String, onRemove: () -> Unit) {
+    val bmp = remember(path) { BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap() }
+    if (bmp != null) Box(Modifier.size(72.dp)) {
+        Image(bmp, null, Modifier.fillMaxSize().clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
+        Text("×", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd).background(Color(0xAA000000)).clickable { onRemove() }.padding(horizontal = 6.dp))
     }
 }
 
@@ -220,8 +274,30 @@ fun Revisao(vm: VM) {
     var alvo by remember { mutableStateOf<ItemState?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { u -> alvo?.let { if (u.isNotEmpty()) vm.addFotos(it, u) } }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Topo("2. Confira e anexe as fotos")
+        Topo("2. Confira os dados e as fotos")
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (vm.aviso.isNotBlank()) Text(vm.aviso, fontWeight = FontWeight.Bold, color = Color(0xFF0B1F3A))
+            if (vm.semItem.isNotEmpty()) Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0))) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Fotos sem item", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    vm.semItem.toList().forEach { p ->
+                        var aberto by remember(p) { mutableStateOf(false) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Mini(p) { vm.semItem.remove(p) }
+                            Box {
+                                OutlinedButton({ aberto = true }) { Text("Escolher item ▾") }
+                                DropdownMenu(aberto, { aberto = false }) {
+                                    vm.reqs.forEach { rq ->
+                                        rq.itens.filter { it.nome.isNotBlank() }.forEach { item ->
+                                            DropdownMenuItem(text = { Text(item.nome) }, onClick = { item.fotos.add(p); vm.semItem.remove(p); aberto = false })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             vm.reqs.forEach { r ->
                 Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -236,18 +312,21 @@ fun Revisao(vm: VM) {
                             Campo(r.data, { r.data = it }, "Atendida em", Modifier.weight(1f))
                         }
                         Campo(r.unidade, { r.unidade = it }, "Unidade requisitante")
-                        r.itens.forEachIndexed { k, it ->
+                        r.itens.forEachIndexed { k, item ->
                             HorizontalDivider()
-                            Campo(it.nome, { v -> it.nome = v }, "Item ${k + 1}")
+                            Campo(item.nome, { v -> item.nome = v }, "Item ${k + 1}")
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Campo(it.pedido, { v -> it.pedido = v }, "Pedido", Modifier.weight(1f), true)
-                                Campo(it.recebido, { v -> it.recebido = v }, "Recebido", Modifier.weight(1f), true)
-                                Campo(it.preco, { v -> it.preco = v }, "Preço", Modifier.weight(1f), true)
+                                Campo(item.pedido, { v -> item.pedido = v }, "Pedido", Modifier.weight(1f), true)
+                                Campo(item.recebido, { v -> item.recebido = v }, "Recebido", Modifier.weight(1f), true)
+                                Campo(item.preco, { v -> item.preco = v }, "Preço", Modifier.weight(1f), true)
                             }
-                            Campo(it.obs, { v -> it.obs = v }, "Observação (opcional)")
+                            Campo(item.obs, { v -> item.obs = v }, "Observação (opcional)")
+                            if (item.fotos.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                item.fotos.toList().forEach { p -> Mini(p) { item.fotos.remove(p) } }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton({ alvo = it; pick.launch("image/*") }, Modifier.weight(1f)) { Text("Fotos (${it.fotos.size})") }
-                                TextButton({ r.itens.remove(it) }) { Text("Remover") }
+                                OutlinedButton({ alvo = item; pick.launch("image/*") }, Modifier.weight(1f)) { Text("Fotos (${item.fotos.size}) +") }
+                                TextButton({ r.itens.remove(item) }) { Text("Remover") }
                             }
                         }
                         OutlinedButton({ r.itens.add(ItemState()) }, Modifier.fillMaxWidth()) { Text("+ Adicionar item") }

@@ -1,8 +1,9 @@
 package com.gvproject.termo
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Rect
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.coroutines.resume
@@ -14,27 +15,74 @@ object Ocr {
     private val UNITS = setOf("BOMB", "UNIDADE", "UNID", "UN", "PACOTE", "PCT", "RESMA", "CX", "CAIXA", "KG", "LT", "PAR", "FRASCO", "L")
     private val SMALL = setOf("de", "da", "do", "das", "dos", "e", "a", "o", "com", "para", "em")
 
-    /** Lê o texto da imagem e devolve as linhas já agrupadas por posição vertical (uma linha da tabela = uma string). */
-    suspend fun linhas(bmp: Bitmap): List<String> = suspendCancellableCoroutine { cont ->
+    data class Linha(val texto: String, val box: Rect)
+    data class Parte(val linhas: List<Linha>, val area: Rect)
+    class Deteccao(val comprovante: Boolean, val bmp: Bitmap, val linhas: List<Linha>) {
+        val texto: String get() = linhas.joinToString(" ") { it.texto }
+    }
+
+    /** Lê o texto da imagem (cada linha com sua posição). */
+    suspend fun reconhecer(bmp: Bitmap): List<Linha> = suspendCancellableCoroutine { cont ->
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             .process(InputImage.fromBitmap(bmp, 0))
-            .addOnSuccessListener { cont.resume(agrupar(it)) }
+            .addOnSuccessListener { t ->
+                cont.resume(t.textBlocks.flatMap { it.lines }.mapNotNull { l -> l.boundingBox?.let { Linha(l.text, it) } })
+            }
             .addOnFailureListener { cont.resumeWithException(it) }
     }
 
-    private fun agrupar(t: Text): List<String> {
-        val ls = t.textBlocks.flatMap { it.lines }.filter { it.boundingBox != null }.sortedBy { it.boundingBox!!.centerY() }
-        val rows = mutableListOf<MutableList<Text.Line>>()
-        for (l in ls) {
-            val b = l.boundingBox!!
+    suspend fun linhas(bmp: Bitmap): List<String> = agrupar(reconhecer(bmp))
+
+    private fun rodar(b: Bitmap, deg: Int): Bitmap =
+        if (deg == 0) b else Bitmap.createBitmap(b, 0, 0, b.width, b.height, Matrix().apply { postRotate(deg.toFloat()) }, true)
+
+    private val PISTA = Regex("COMPROVANTE|Requisi|Atendid|Unidade de Custo|Total Atendido", RegexOption.IGNORE_CASE)
+
+    /** Descobre se a imagem é um comprovante (testando as 4 rotações) ou uma foto comum. */
+    suspend fun detectar(bmp: Bitmap): Deteccao {
+        var primeira: List<Linha>? = null
+        for (deg in intArrayOf(0, 90, 270, 180)) {
+            val b = rodar(bmp, deg)
+            val ls = reconhecer(b)
+            if (primeira == null) primeira = ls
+            if (PISTA.findAll(ls.joinToString(" ") { it.texto }).count() >= 2) return Deteccao(true, b, ls)
+        }
+        return Deteccao(false, bmp, primeira ?: emptyList())
+    }
+
+    /** Separa vários comprovantes que estejam na mesma foto (um título "COMPROVANTE" por papel). */
+    fun dividir(ls: List<Linha>, w: Int, h: Int): List<Parte> {
+        val pad = 40
+        fun uniao(l: List<Linha>): Rect { val r = Rect(l[0].box); l.forEach { r.union(it.box) }; return r }
+        fun limitar(r: Rect, l: Int, t: Int, rt: Int, b: Int): Rect =
+            Rect(maxOf(r.left - pad, l), maxOf(r.top - pad, t), minOf(r.right + pad, rt), minOf(r.bottom + pad, b))
+        if (ls.isEmpty()) return emptyList()
+        val tit = ls.filter { it.texto.contains("COMPROVANTE", true) }
+        if (tit.size < 2) return listOf(Parte(ls, limitar(uniao(ls), 0, 0, w, h)))
+        val xs = tit.map { it.box.centerX() }; val ys = tit.map { it.box.centerY() }
+        val horizontal = (xs.max() - xs.min()) >= (ys.max() - ys.min())
+        val lim = (if (horizontal) xs else ys).sorted().zipWithNext { a, b -> (a + b) / 2 }
+        fun idx(l: Linha): Int { val c = if (horizontal) l.box.centerX() else l.box.centerY(); return lim.count { c >= it } }
+        return ls.groupBy { idx(it) }.toSortedMap().map { (k, g) ->
+            val a = if (k > 0) lim[k - 1] else 0
+            val z = if (k < lim.size) lim[k] else (if (horizontal) w else h)
+            val u = uniao(g)
+            Parte(g, if (horizontal) limitar(u, a, 0, z, h) else limitar(u, 0, a, w, z))
+        }
+    }
+
+    fun agrupar(ls: List<Linha>): List<String> {
+        val ordenadas = ls.sortedBy { it.box.centerY() }
+        val rows = mutableListOf<MutableList<Linha>>()
+        for (l in ordenadas) {
             val last = rows.lastOrNull()
             if (last != null) {
-                val cy = last.map { it.boundingBox!!.centerY() }.average()
-                if (abs(b.centerY() - cy) < 0.6 * b.height()) { last.add(l); continue }
+                val cy = last.map { it.box.centerY() }.average()
+                if (abs(l.box.centerY() - cy) < 0.6 * l.box.height()) { last.add(l); continue }
             }
             rows.add(mutableListOf(l))
         }
-        return rows.map { r -> r.sortedBy { it.boundingBox!!.left }.joinToString(" ") { it.text } }
+        return rows.map { r -> r.sortedBy { it.box.left }.joinToString(" ") { it.texto } }
     }
 
     private fun money(s: String) = s.replace(".", "").replace(",", ".").toDouble()
